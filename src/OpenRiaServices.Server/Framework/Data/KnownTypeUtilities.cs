@@ -98,5 +98,6 @@ namespace OpenRiaServices.Server
 
             return derivedTypes;
         }
+        internal static HashSet<ITypeShape> ImportDerivedTypes(ITypeShape type, bool inherit)
     }
 }

@@ -2,7 +2,6 @@ using Nerdbank.MessagePack;
 using OpenRiaServices.Client.DomainClients.MessagePack;
 using OpenRiaServices.Client.DomainClients.MessagePack.Converters;
 using PolyType;
-using PolyType.Abstractions;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -10,6 +9,7 @@ using System.IO.Pipelines;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Text;
 
 #nullable enable
 
@@ -39,6 +39,8 @@ namespace OpenRiaServices.Client.DomainClients
         {
             TypeShapeProvider = typeShapeProvider ?? PolyType.ReflectionProvider.ReflectionTypeShapeProvider.Default;
 
+            Internal.MetaType.TypeShapeProvider ??= TypeShapeProvider;
+
             BaseSerializerSerializer = MessagePackUtility.ConfigureSerializer(serializer ?? new MessagePackSerializer(),
                 [new MessagePackMethodParametersConverter(TypeShapeProvider), new ChangeSetEntryConverter()]);
         }
@@ -58,16 +60,110 @@ namespace OpenRiaServices.Client.DomainClients
             return _serializerCache.GetOrAdd(service, static (_, args) =>
             {
                 MessagePackHttpDomainClientFactory This = args.Item1;
-                // Create a final serializer which use ObjectConverterFactory to do custom union converter
-                // while delegating actual serialization to objectSerialiser
-                var converterFactory = new ObjectConverterFactory(args.knownTypes, args.Item1.TypeShapeProvider, args.Item1.BaseSerializerSerializer);
+
+                MethodInfo createMapping = typeof(MessagePackHttpDomainClientFactory).GetMethod(nameof(CreateDerivedTypeMapping), BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+                // Supress inheritance 
+                HashSet<Type> allTypes = new HashSet<Type>(args.knownTypes);
+                foreach (Type knownType in args.knownTypes)
+                    allTypes.UnionWith(Server.KnownTypeUtilities.ImportDerivedTypes(knownType, true));
+
+                Dictionary<Type, HashSet<Type>> allTypeHierarchies = ComputeKnownTypeSet(allTypes);
+
+                List<DerivedTypeUnion> derivedTypeUnions = new List<DerivedTypeUnion>();
+                foreach (var kvp in allTypeHierarchies)
+                {
+                    Type baseType = kvp.Key;
+                    HashSet<Type> derivedTypes = kvp.Value;
+
+                    // Skip base types since they have all KnownTypeAttributes
+                    if (baseType.BaseType == typeof(Entity))
+                        continue;
+
+                    if (derivedTypes.Count > 1 || (derivedTypes.Count == 1 && !derivedTypes.Contains(baseType)))
+                    {
+                        derivedTypeUnions.Add((DerivedTypeUnion)createMapping.MakeGenericMethod(baseType).Invoke(This, [derivedTypes])!);
+                    }
+                }
+
+                //var objectConverter = new ObjectConverter<object>(allTypes, This.TypeShapeProvider, This.BaseSerializerSerializer);
+                derivedTypeUnions.Add(This.CreateDerivedTypeMapping<object>(allTypes));
+
+                // Create the serializer
                 return args.Item1.BaseSerializerSerializer with
                 {
-                    DerivedTypeUnions = [.. converterFactory.GetDerivedTypeUnions(), .. args.Item1.BaseSerializerSerializer.DerivedTypeUnions],
-                    ConverterFactories = [converterFactory, .. args.Item1.BaseSerializerSerializer.ConverterFactories],
+                    //Converters = [objectConverter, .. args.Item1.BaseSerializerSerializer.Converters],
+                    DerivedTypeUnions = [.. derivedTypeUnions, .. args.Item1.BaseSerializerSerializer.DerivedTypeUnions]
                 };
             }, (this, knownTypes));
         }
 
+
+        CustomDerivedShapeMapping<TBase> CreateDerivedTypeMapping<TBase>(HashSet<Type> derviedTypes)
+        {
+            var mapping = new CustomDerivedShapeMapping<TBase>();
+            foreach (var derivedType in derviedTypes)
+            {
+                if (derivedType == typeof(TBase))
+                    continue;
+
+                var typeShape = TypeShapeProvider.GetTypeShapeOrThrow(derivedType);
+                while (typeShape is PolyType.Abstractions.IUnionTypeShape union)
+                    typeShape = union.BaseType;
+
+                DerivedTypeIdentifier alias = new DerivedTypeIdentifier(Encoding.UTF8.GetString(MessagePackUtility.GetDiscriminator(typeShape.Type)));
+                mapping.AddDerived(alias, typeShape);
+            }
+
+            return mapping;
+        }
+
+        /// <summary>
+        /// Need to subclass in order to allow calling non-generic method to add mapping
+        /// </summary>
+        class CustomDerivedShapeMapping<TBase> : DerivedShapeMapping<TBase>
+        {
+            public void AddDerived(DerivedTypeIdentifier alias, ITypeShape typeShape)
+            {
+                base.Add(alias, typeShape);
+            }
+        }
+
+        /// <summary>
+        /// Computes the closure of known types for all the <paramref name="types" />.
+        /// </summary>
+        /// <returns>A dictionary, keyed by type and containing all the
+        /// declared known types for it (including itself), including the transitive closure.
+        /// </returns>
+        private static Dictionary<Type, HashSet<Type>> ComputeKnownTypeSet(IEnumerable<Type> types)
+        {
+            Dictionary<Type, HashSet<Type>> closure = new Dictionary<Type, HashSet<Type>>();
+
+            // Gather all the explicit derived types from attributes.
+            foreach (Type entityType in types)
+            {
+                HashSet<Type> knownTypes = Server.KnownTypeUtilities.ImportDerivedTypes(entityType, /* inherit */ true);
+                knownTypes.Add(entityType);
+                closure[entityType] = knownTypes;
+            }
+
+            // 2nd pass -- add all the derived types' known types back to their base so we have the closure
+            foreach (Type entityType in types)
+            {
+                HashSet<Type> knownTypes = closure[entityType];
+                for (Type? baseType = entityType.BaseType;
+                     baseType != null && baseType != typeof(Entity);
+                     baseType = baseType.BaseType)
+                {
+                    if (closure.TryGetValue(baseType, out HashSet<Type>? hash))
+                    {
+                        hash.UnionWith(knownTypes);
+                    }
+                }
+
+                System.Diagnostics.Debug.Assert(knownTypes.IsSubsetOf(types), "Known types should always contain at least the type itself.");
+            }
+            return closure;
+        }
     }
 }
